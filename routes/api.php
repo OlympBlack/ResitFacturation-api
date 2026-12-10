@@ -242,12 +242,17 @@ if (! function_exists('rf_normalisation_payload')) {
    TABLEAU DE BORD
    ===================================================================== */
 Route::get('dashboard', function () {
-    $factures = Facture::with('typeFacture')->get();
+    $factures = Facture::with(['typeFacture', 'derniereNormalisation'])->get();
 
-    $paiement = ['paye' => 0, 'partiel' => 0, 'impaye' => 0];
+    $normalisations = ['normalisee' => 0, 'non_normalisee' => 0, 'avoir' => 0];
     foreach ($factures as $facture) {
-        $statut = $facture->statut_paiement ?: 'impaye';
-        $paiement[$statut] = ($paiement[$statut] ?? 0) + 1;
+        if (rf_titre_facture($facture) === 'FACTURE D\'AVOIR') {
+            $normalisations['avoir']++;
+        } elseif ($facture->derniereNormalisation?->statut === 'confirmee') {
+            $normalisations['normalisee']++;
+        } else {
+            $normalisations['non_normalisee']++;
+        }
     }
 
     $monthly = [];
@@ -287,7 +292,7 @@ Route::get('dashboard', function () {
                 'articles' => CaisseArticle::count(),
                 'normalisations' => FactureNormalisation::count(),
             ],
-            'paiement' => $paiement,
+            'normalisations' => $normalisations,
             'monthly' => $monthly,
             'recentes' => $recentes,
         ],
@@ -777,24 +782,38 @@ Route::delete('clients/{type}/{id}', function (string $type, int $id) {
 /* =====================================================================
    TYPES AIB
    ===================================================================== */
-Route::get('types-aib', function () {
+Route::get('types-aib', function (Request $request) {
+    $query = TypeAib::query()->orderBy('ordre')->orderBy('id');
+
+    if ($request->boolean('actifs_seulement') || $request->get('actif') === '1') {
+        $query->where('actif', true);
+    }
+
     return response()->json([
         'success' => true,
-        'data' => TypeAib::orderBy('ordre')->orderBy('id')->get(),
+        'data' => $query->get(),
     ]);
 });
 
 Route::post('types-aib', function (Request $request) {
+    $request->merge(['code' => strtoupper(trim((string) $request->input('code')))]);
+
     $data = $request->validate([
-        'code' => 'required|string|max:20',
+        'code' => 'required|string|max:20|unique:types_aib,code',
         'libelle' => 'required|string|max:255',
-        'taux' => 'required|numeric',
+        'taux' => 'required|numeric|min:0|max:100',
         'code_dgi' => 'nullable|string|max:5',
         'description' => 'nullable|string',
         'actif' => 'boolean',
         'par_defaut' => 'boolean',
         'ordre' => 'nullable|integer',
     ]);
+
+    $data['code_dgi'] = $data['code_dgi'] ?? TypeAib::codeDgiPourTaux((float) $data['taux']);
+
+    if (! empty($data['par_defaut'])) {
+        TypeAib::query()->update(['par_defaut' => false]);
+    }
 
     $type = TypeAib::create($data);
 
@@ -802,16 +821,24 @@ Route::post('types-aib', function (Request $request) {
 });
 
 Route::put('types-aib/{typeAib}', function (Request $request, TypeAib $typeAib) {
+    $request->merge(['code' => strtoupper(trim((string) $request->input('code')))]);
+
     $data = $request->validate([
-        'code' => 'required|string|max:20',
+        'code' => 'required|string|max:20|unique:types_aib,code,'.$typeAib->id,
         'libelle' => 'required|string|max:255',
-        'taux' => 'required|numeric',
+        'taux' => 'required|numeric|min:0|max:100',
         'code_dgi' => 'nullable|string|max:5',
         'description' => 'nullable|string',
         'actif' => 'boolean',
         'par_defaut' => 'boolean',
         'ordre' => 'nullable|integer',
     ]);
+
+    $data['code_dgi'] = $data['code_dgi'] ?? TypeAib::codeDgiPourTaux((float) $data['taux']);
+
+    if (! empty($data['par_defaut'])) {
+        TypeAib::where('id', '!=', $typeAib->id)->update(['par_defaut' => false]);
+    }
 
     $typeAib->update($data);
 
