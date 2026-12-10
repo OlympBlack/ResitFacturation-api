@@ -1,0 +1,156 @@
+<?php
+
+namespace App\Services\Caisse;
+
+/**
+ * Calculs centraux des factures.
+ * Toutes les règles de calcul passent par ce service pour éviter la
+ * duplication et permettre une validation unitaire.
+ */
+class FactureCalculService
+{
+    public const TAUX_FRAIS_GESTION_DEFAUT = 12.0;
+    public const TAUX_TVA_DEFAUT = 18.0;
+
+    /**
+     * Rubriques de la facture de gestion locative :
+     *  - B : frais de gestion (taxable) = loyer brut x taux_frais + TVA
+     *  - F : part du propriétaire (non taxable)
+     *
+     * Deux modes pour la part du propriétaire :
+     *  - 'net'  : F = loyer brut - frais de gestion TTC  (conforme à l'exemplaire de facture)
+     *  - 'brut' : F = loyer brut                        (hypothèse du cahier des charges)
+     *
+     * @param float $loyerBrut
+     * @param float|null $tauxFraisGestion en % (12 par défaut)
+     * @param float|null $tauxTva en % (18 par défaut)
+     * @param string $modePartProprietaire 'net' ou 'brut'
+     * @return array{lignes: array, totaux: array}
+     */
+    public function calculerGestionLocative(
+        float $loyerBrut,
+        ?float $tauxFraisGestion = null,
+        ?float $tauxTva = null,
+        string $modePartProprietaire = 'net'
+    ): array {
+        if ($loyerBrut < 0) {
+            throw new \InvalidArgumentException('Le loyer brut ne peut pas être négatif.');
+        }
+        if (!in_array($modePartProprietaire, ['net', 'brut'], true)) {
+            throw new \InvalidArgumentException("Mode de part du propriétaire invalide : {$modePartProprietaire}.");
+        }
+
+        $tauxFrais = $tauxFraisGestion ?? self::TAUX_FRAIS_GESTION_DEFAUT;
+        $tauxTva = $tauxTva ?? self::TAUX_TVA_DEFAUT;
+
+        // Frais de gestion : HT puis TVA (équivalent à loyer x 0,1416 avec 12 % et 18 %)
+        $fraisHt = $this->arrondir($loyerBrut * $tauxFrais / 100);
+        $fraisTva = $this->arrondir($fraisHt * $tauxTva / 100);
+        $fraisTtc = $this->arrondir($fraisHt + $fraisTva);
+
+        $partProprietaire = match ($modePartProprietaire) {
+            'net' => $this->arrondir($loyerBrut - $fraisTtc),
+            'brut' => $this->arrondir($loyerBrut),
+        };
+
+        $lignes = [
+            [
+                'rubrique_code' => 'B',
+                'designation' => 'Frais de gestion',
+                'unite' => 'unité',
+                'quantite' => 1,
+                'prix_unitaire' => $fraisTtc,
+                'tax_group' => 'B',
+                'montant_ht' => $fraisHt,
+                'taux_tva' => $tauxTva,
+                'montant_tva' => $fraisTva,
+                'montant_ttc' => $fraisTtc,
+                'ordre' => 1,
+            ],
+            [
+                'rubrique_code' => 'F',
+                'designation' => 'Part du propriétaire',
+                'unite' => 'unité',
+                'quantite' => 1,
+                'prix_unitaire' => $partProprietaire,
+                'tax_group' => 'F',
+                'montant_ht' => $partProprietaire,
+                'taux_tva' => 0,
+                'montant_tva' => 0,
+                'montant_ttc' => $partProprietaire,
+                'ordre' => 2,
+            ],
+        ];
+
+        return [
+            'lignes' => $lignes,
+            'totaux' => $this->calculerTotaux($lignes),
+        ];
+    }
+
+    /**
+     * Calcule les totaux d'une facture à partir de ses lignes
+     * (montants HT/TVA/TTC déjà renseignés).
+     */
+    public function calculerTotaux(array $lignes): array
+    {
+        $montantHt = 0.0;
+        $montantTva = 0.0;
+        $montantTtc = 0.0;
+
+        foreach ($lignes as $ligne) {
+            $montantHt += (float) ($ligne['montant_ht'] ?? 0);
+            $montantTva += (float) ($ligne['montant_tva'] ?? 0);
+            $montantTtc += (float) ($ligne['montant_ttc'] ?? 0);
+        }
+
+        return [
+            'montant_ht' => $this->arrondir($montantHt),
+            'tva' => $this->arrondir($montantTva),
+            'montant_ttc' => $this->arrondir($montantTtc),
+            'montant_total' => $this->arrondir($montantTtc),
+            'montant_restant' => $this->arrondir($montantTtc),
+        ];
+    }
+
+    /**
+     * Construit une ligne de facture générique à partir d'un prix unitaire TTC.
+     */
+    public function construireLigne(
+        string $designation,
+        float $prixUnitaireTtc,
+        float $quantite = 1,
+        ?float $tauxTva = null,
+        ?string $taxGroup = null,
+        ?string $rubriqueCode = null,
+        int $ordre = 0,
+        string $unite = 'unité'
+    ): array {
+        $taux = $tauxTva ?? 0.0;
+        $montantTtc = $this->arrondir($prixUnitaireTtc * $quantite);
+        $montantHt = $taux > 0 ? $this->arrondir($montantTtc / (1 + $taux / 100)) : $montantTtc;
+        $montantTva = $this->arrondir($montantTtc - $montantHt);
+
+        return [
+            'rubrique_code' => $rubriqueCode,
+            'designation' => $designation,
+            'unite' => $unite,
+            'quantite' => $quantite,
+            'prix_unitaire' => $this->arrondir($prixUnitaireTtc),
+            'tax_group' => $taxGroup,
+            'montant_ht' => $montantHt,
+            'taux_tva' => $taux,
+            'montant_tva' => $montantTva,
+            'montant_ttc' => $montantTtc,
+            'ordre' => $ordre,
+        ];
+    }
+
+    /**
+     * Arrondi au centime (2 décimales), mode half-up.
+     */
+    public function arrondir(float $montant): float
+    {
+        return round($montant + 1e-9, 2);
+    }
+}
