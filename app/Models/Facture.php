@@ -12,6 +12,18 @@ class Facture extends Model
 {
     use SoftDeletes;
 
+    public const STATUT_BROUILLON = 'brouillon';
+
+    public const STATUT_EMISEE = 'emise';
+
+    public const STATUT_ANNULEE = 'annulee';
+
+    public const STATUT_PAIEMENT_IMPAYE = 'impaye';
+
+    public const STATUT_PAIEMENT_PARTIEL = 'partiel';
+
+    public const STATUT_PAIEMENT_PAYE = 'paye';
+
     protected $fillable = [
         'reference',
         'exercice',
@@ -22,6 +34,10 @@ class Facture extends Model
         'client_id',
         'client_type',
         'reference_origine',
+        'mode_paiement',
+        'type_aib_id',
+        'taux_aib',
+        'montant_aib',
         'montant_ht',
         'tva',
         'montant_ttc',
@@ -36,6 +52,8 @@ class Facture extends Model
 
     protected $casts = [
         'exercice' => 'integer',
+        'taux_aib' => 'decimal:2',
+        'montant_aib' => 'decimal:2',
         'montant_ht' => 'decimal:2',
         'tva' => 'decimal:2',
         'montant_ttc' => 'decimal:2',
@@ -51,6 +69,11 @@ class Facture extends Model
     public function typeFacture(): BelongsTo
     {
         return $this->belongsTo(TypeFacture::class, 'type_facture_id');
+    }
+
+    public function typeAib(): BelongsTo
+    {
+        return $this->belongsTo(TypeAib::class, 'type_aib_id');
     }
 
     public function lignes(): HasMany

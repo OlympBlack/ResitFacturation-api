@@ -2,12 +2,19 @@
 
 namespace App\Services\Caisse;
 
-use App\Models\Caisse\Facture;
-use App\Models\Caisse\FactureLigne;
-use App\Models\Caisse\FactureNormalisation;
+use App\Models\ClientMorale;
+use App\Models\ClientPhysique;
+use App\Models\DgiConfiguration;
+use App\Models\Facture;
+use App\Models\FactureLigne;
+use App\Models\FactureNormalisation;
+use App\Models\User;
 use App\Services\Dgi\DgiClientFactory;
+use App\Services\Dgi\DgiClientInterface;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use RuntimeException;
+use Throwable;
 
 /**
  * Orchestration de la normalisation DGI d'une facture.
@@ -24,8 +31,7 @@ class FactureNormalisationService
     public function __construct(
         protected DgiClientFactory $clientFactory,
         protected FactureCalculService $calculService
-    ) {
-    }
+    ) {}
 
     /**
      * Déclenche la normalisation complète (soumission + confirmation).
@@ -33,25 +39,23 @@ class FactureNormalisationService
     public function normaliser(Facture $facture, ?int $userId = null): FactureNormalisation
     {
         return DB::transaction(function () use ($facture, $userId) {
-            // Verrou : une seule tentative active à la fois
             $factureVerrouillee = Facture::whereKey($facture->id)->lockForUpdate()->first();
 
-            // Une facture annulée / ayant déjà un avoir DGI ne peut pas être renormalisée
-            if ($factureVerrouillee->statut === Facture::STATUT_ANNULLEE) {
-                throw new \RuntimeException(
+            if ($factureVerrouillee->statut === Facture::STATUT_ANNULEE) {
+                throw new RuntimeException(
                     'Cette facture a été annulée avec émission d\'une facture d\'avoir DGI et ne peut plus être normalisée.'
                 );
             }
 
             $derniere = $factureVerrouillee->normalisations()->latest('id')->first();
-            if ($derniere && in_array($derniere->statut, ['en_attente'], true)) {
-                throw new \RuntimeException(
+            if ($derniere && $derniere->statut === 'en_attente') {
+                throw new RuntimeException(
                     'Une tentative de normalisation est déjà en cours pour cette facture.'
                 );
             }
 
             $tentative = ($derniere->tentative ?? 0) + 1;
-            $config = \App\Models\Caisse\DgiConfiguration::active()->first();
+            $config = DgiConfiguration::active()->first();
 
             $normalisation = FactureNormalisation::create([
                 'facture_id' => $factureVerrouillee->id,
@@ -64,22 +68,36 @@ class FactureNormalisationService
 
             $client = $this->clientFactory->make($config);
 
-            // Garde-fou anti-doublon : une facture DGI peut déjà exister pour
-            // cette facture locale si une tentative précédente a été interrompue.
-            $statut = $client->statut();
-            $uidExistant = $this->rechercherUidEnAttente($statut, $factureVerrouillee);
-            if ($uidExistant) {
-                return $this->finaliserAvecUid($factureVerrouillee, $normalisation, $client, $uidExistant);
+            try {
+                // Garde-fou anti-doublon : une facture DGI peut déjà exister pour
+                // cette facture locale si une tentative précédente a été interrompue.
+                $statut = $client->statut();
+                $uidExistant = $this->rechercherUidEnAttente($statut, $factureVerrouillee);
+                if ($uidExistant) {
+                    return $this->finaliserAvecUid($factureVerrouillee, $normalisation, $client, $uidExistant);
+                }
+
+                $payload = $this->construirePayload($factureVerrouillee, $userId);
+                $normalisation->request_json = $payload;
+                $normalisation->save();
+
+                $reponse = $client->soumettreFacture($payload);
+            } catch (Throwable $e) {
+                Log::error('Erreur réseau/API DGI lors de la normalisation', [
+                    'facture_id' => $factureVerrouillee->id,
+                    'message' => $e->getMessage(),
+                ]);
+
+                $normalisation->statut = 'erreur_reseau';
+                $normalisation->error_desc = $e->getMessage();
+                $normalisation->save();
+
+                return $normalisation;
             }
 
-            $payload = $this->construirePayload($factureVerrouillee, $userId);
-            $normalisation->request_json = $payload;
-            $normalisation->save();
-
-            $reponse = $client->soumettreFacture($payload);
             $normalisation->response_json = $reponse;
 
-            if (!empty($reponse['errorCode']) || empty($reponse['uid'])) {
+            if (! empty($reponse['errorCode']) || empty($reponse['uid'])) {
                 $normalisation->statut = 'rejetee';
                 $normalisation->error_code = $reponse['errorCode'] ?? null;
                 $normalisation->error_desc = $reponse['errorDesc'] ?? 'Réponse invalide de l\'API DGI';
@@ -91,7 +109,6 @@ class FactureNormalisationService
             $normalisation->uid = $reponse['uid'];
             $normalisation->save();
 
-            // Contrôle croisé des totaux avant confirmation (recommandation DGI)
             $ecart = $this->detecterEcartTotaux($factureVerrouillee, $reponse);
             if ($ecart !== null) {
                 $normalisation->statut = 'ecart_totaux';
@@ -117,8 +134,8 @@ class FactureNormalisationService
                 ->latest('id')
                 ->first();
 
-            if (!$normalisation) {
-                throw new \RuntimeException('Aucune demande de facture en attente à confirmer.');
+            if (! $normalisation) {
+                throw new RuntimeException('Aucune demande de facture en attente à confirmer.');
             }
 
             $client = $this->clientFactory->make();
@@ -131,21 +148,19 @@ class FactureNormalisationService
 
     /**
      * Annule une facture déjà normalisée (statut confirmée) ou en attente.
-     * Pour une facture confirmée, émet obligatoirement une Facture d'Avoir (FA) auprès de l'e-MCF DGI
-     * avec pour référence le code MECeF/DGI de la facture d'origine.
-     * Récupère les nouveaux éléments de sécurité DGI de l'avoir (compteur FA, nouveau code MECeF, nouveau QR code).
+     * Pour une facture confirmée, émet obligatoirement une Facture d'Avoir (FA)
+     * auprès de l'e-MCF DGI avec pour référence le code MECeF/DGI de la facture
+     * d'origine, puis récupère les nouveaux éléments de sécurité de l'avoir.
      */
     public function annulerFactureNormalisee(Facture $facture, ?int $userId = null): FactureNormalisation
     {
         return DB::transaction(function () use ($facture, $userId) {
             $factureVerrouillee = Facture::whereKey($facture->id)->lockForUpdate()->first();
 
-            // 1. Vérifier si la facture a déjà été annulée
-            if ($factureVerrouillee->statut === Facture::STATUT_ANNULLEE) {
-                throw new \RuntimeException('Cette facture a déjà été annulée (facture d\'avoir déjà émise).');
+            if ($factureVerrouillee->statut === Facture::STATUT_ANNULEE) {
+                throw new RuntimeException('Cette facture a déjà été annulée (facture d\'avoir déjà émise).');
             }
 
-            // 2. Vérifier s'il y a une demande en attente d'abord (non encore confirmée)
             $enAttente = $factureVerrouillee->normalisations()
                 ->where('statut', 'en_attente')
                 ->whereNotNull('uid')
@@ -156,21 +171,19 @@ class FactureNormalisationService
                 return $this->annulerEnAttente($factureVerrouillee, $userId);
             }
 
-            // 3. Chercher la dernière normalisation confirmée avec code MECeF/DGI
             $confirmee = $factureVerrouillee->normalisations()
                 ->where('statut', 'confirmee')
                 ->whereNotNull('code_meccef_dgi')
                 ->latest('id')
                 ->first();
 
-            if (!$confirmee) {
-                throw new \RuntimeException('Aucune normalisation confirmée à annuler pour cette facture.');
+            if (! $confirmee) {
+                throw new RuntimeException('Aucune normalisation confirmée à annuler pour cette facture.');
             }
 
-            $config = \App\Models\Caisse\DgiConfiguration::active()->first();
+            $config = DgiConfiguration::active()->first();
             $client = $this->clientFactory->make($config);
 
-            // 4. Construire le payload de la facture d'avoir (FA ou EA)
             $typeDgi = $factureVerrouillee->typeFacture?->code_dgi ?? 'FV';
             $typeAvoir = ($typeDgi === 'EV') ? 'EA' : 'FA';
 
@@ -178,34 +191,29 @@ class FactureNormalisationService
             $payloadAvoir['type'] = $typeAvoir;
             $payloadAvoir['reference'] = $confirmee->code_meccef_dgi;
 
-            // 5. Soumettre la facture d'avoir à l'API e-MCF DGI
             $reponseSoumission = $client->soumettreFacture($payloadAvoir);
 
-            if (!empty($reponseSoumission['errorCode']) || empty($reponseSoumission['uid'])) {
+            if (! empty($reponseSoumission['errorCode']) || empty($reponseSoumission['uid'])) {
                 $errCode = $reponseSoumission['errorCode'] ?? 'ERR';
                 $errDesc = $reponseSoumission['errorDesc'] ?? 'Échec de soumission de la facture d\'avoir auprès de la DGI.';
                 Log::error("Erreur soumission avoir DGI facture {$factureVerrouillee->id}: [{$errCode}] {$errDesc}");
-                throw new \RuntimeException("Erreur DGI [{$errCode}] : {$errDesc}");
+                throw new RuntimeException("Erreur DGI [{$errCode}] : {$errDesc}");
             }
 
             $uidAvoir = $reponseSoumission['uid'];
-
-            // 6. Finaliser / Confirmer l'avoir auprès de l'API e-MCF DGI
             $reponseFinalisation = $client->finaliserFacture($uidAvoir, 'confirm');
 
-            if (!empty($reponseFinalisation['errorCode'])) {
+            if (! empty($reponseFinalisation['errorCode'])) {
                 $errCode = $reponseFinalisation['errorCode'] ?? 'ERR';
                 $errDesc = $reponseFinalisation['errorDesc'] ?? 'Échec de confirmation de la facture d\'avoir auprès de la DGI.';
                 Log::error("Erreur confirmation avoir DGI facture {$factureVerrouillee->id}: [{$errCode}] {$errDesc}");
-                throw new \RuntimeException("Erreur DGI [{$errCode}] : {$errDesc}");
+                throw new RuntimeException("Erreur DGI [{$errCode}] : {$errDesc}");
             }
 
-            // 7. Marquer la normalisation de vente précédente comme annulée
             $confirmee->statut = 'annulee';
             $confirmee->user_id = $userId ?? $confirmee->user_id;
             $confirmee->save();
 
-            // 8. Enregistrer la nouvelle normalisation confirmée représentant l'AVOIR (avec compteur FA)
             $tentative = ($factureVerrouillee->normalisations()->max('tentative') ?? 0) + 1;
             $normalisationAvoir = FactureNormalisation::create([
                 'facture_id' => $factureVerrouillee->id,
@@ -224,8 +232,7 @@ class FactureNormalisationService
                 'response_json' => $reponseFinalisation,
             ]);
 
-            // 9. Mettre à jour l'état de la facture en ANNULÉE avec la référence d'origine
-            $factureVerrouillee->statut = Facture::STATUT_ANNULLEE;
+            $factureVerrouillee->statut = Facture::STATUT_ANNULEE;
             $factureVerrouillee->reference_origine = $confirmee->code_meccef_dgi;
             $factureVerrouillee->save();
 
@@ -247,8 +254,8 @@ class FactureNormalisationService
                 ->latest('id')
                 ->first();
 
-            if (!$normalisation) {
-                throw new \RuntimeException('Aucune demande de facture en attente à annuler.');
+            if (! $normalisation) {
+                throw new RuntimeException('Aucune demande de facture en attente à annuler.');
             }
 
             $client = $this->clientFactory->make();
@@ -266,14 +273,14 @@ class FactureNormalisationService
     protected function finaliserAvecUid(
         Facture $facture,
         FactureNormalisation $normalisation,
-        \App\Services\Dgi\DgiClientInterface $client,
+        DgiClientInterface $client,
         string $uid
     ): FactureNormalisation {
         $reponse = $client->finaliserFacture($uid, 'confirm');
         $normalisation->uid = $uid;
         $normalisation->response_json = $reponse;
 
-        if (!empty($reponse['errorCode'])) {
+        if (! empty($reponse['errorCode'])) {
             $normalisation->statut = in_array($reponse['errorCode'], ['20'], true) ? 'erreur_api' : 'rejetee';
             $normalisation->error_code = $reponse['errorCode'];
             $normalisation->error_desc = $reponse['errorDesc'] ?? null;
@@ -284,7 +291,6 @@ class FactureNormalisationService
 
         $code = $reponse['codeMECeFDGI'] ?? null;
         if (empty($code)) {
-            // La DGI renvoie les éléments de sécurité vides lorsque la facture est annulée
             $normalisation->statut = 'annulee';
             $normalisation->save();
 
@@ -307,24 +313,24 @@ class FactureNormalisationService
     }
 
     /**
-     * Construit le InvoiceRequestDataDto à partir de la facture locale.
+     * Construit le payload e-MCF à partir de la facture locale.
      *
      * Structure conforme à la spécification Swagger e-MCF :
      *  - items[].price : entier, prix unitaire TTC ;
      *  - operator       : identité de l'opérateur (obligatoire, sinon erreur 13) ;
      *  - payment        : tableau de PaymentDto.
+     *
+     * @return array<string, mixed>
      */
     public function construirePayload(Facture $facture, ?int $userId = null): array
     {
-        $config = \App\Models\Caisse\DgiConfiguration::active()->first();
+        $config = DgiConfiguration::active()->first();
         $typeDgi = $facture->typeFacture?->code_dgi ?? 'FV';
-
         $isAvoir = $typeDgi === 'FA' || $typeDgi === 'EA';
 
         $items = $facture->lignes->map(function (FactureLigne $ligne) use ($isAvoir) {
             $taxGroup = strtoupper((string) $ligne->tax_group);
-            if (!in_array($taxGroup, ['A', 'B', 'C', 'D', 'E', 'F'], true)) {
-                // Repli : une ligne avec TVA est taxée en B (18 %), sinon F (0 %).
+            if (! in_array($taxGroup, ['A', 'B', 'C', 'D', 'E', 'F'], true)) {
                 $taxGroup = (float) $ligne->taux_tva > 0 ? 'B' : 'F';
             }
 
@@ -351,48 +357,25 @@ class FactureNormalisationService
         }
 
         $payload = [
-            'ifu' => $config->ifu ?? $facture->justificatif?->emetteur?->ifu,
+            'ifu' => $config->ifu ?? null,
             'aib' => $aibCode,
             'type' => $typeDgi,
             'items' => $items,
             'operator' => $this->resoudreOperateur($facture, $userId),
         ];
 
-        if ($facture->client) {
-            $client = $facture->client;
-            $nomClient = $client->clientMoral?->raison_sociale
-                ?? trim(($client->clientPhysique?->nom ?? '') . ' ' . ($client->clientPhysique?->prenoms ?? ''))
-                ?: null;
-
-            $clientPayload = array_filter([
-                'ifu' => $client->ifu ?: null,
-                'name' => $nomClient ?: null,
-                'contact' => $client->email ?: null,
-                'address' => $client->adresseClient?->adresse ?: null,
-            ]);
-            if ($clientPayload !== []) {
-                $payload['client'] = $clientPayload;
-            }
+        $clientPayload = $this->clientPayload($facture);
+        if ($clientPayload !== []) {
+            $payload['client'] = $clientPayload;
         }
 
-        $modePaiement = $facture->justificatif?->mode_paiement;
-        $nomPaiement = match (strtolower((string) $modePaiement)) {
-            'espèce', 'especes', 'cash' => 'ESPECES',
-            'cheque', 'chèque' => 'CHEQUES',
-            'virement' => 'VIREMENT',
-            'carte_bancaire', 'carte' => 'CARTEBANCAIRE',
-            'mobile_money', 'mobile money' => 'MOBILEMONEY',
-            'credit', 'crédit' => 'CREDIT',
-            'autre' => 'AUTRE',
-            default => 'ESPECES',
-        };
+        $nomPaiement = $this->nomPaiementDgi($facture->mode_paiement);
         $amountTotal = (int) round((float) $facture->montant_total);
         $payload['payment'] = [[
             'name' => $nomPaiement,
             'amount' => $isAvoir ? -$amountTotal : $amountTotal,
         ]];
 
-        // Avoirs : référence de 24 caractères = code MECeF/DGI de la facture d'origine
         if ($isAvoir) {
             $payload['reference'] = $facture->reference_origine;
         }
@@ -401,35 +384,79 @@ class FactureNormalisationService
     }
 
     /**
+     * Objet "client" attendu par l'e-MCF.
+     *
+     * @return array<string, string>
+     */
+    protected function clientPayload(Facture $facture): array
+    {
+        if (! $facture->client_id) {
+            return [];
+        }
+
+        if ($facture->client_type === 'moral') {
+            $client = ClientMorale::find($facture->client_id);
+            if (! $client) {
+                return [];
+            }
+            $nom = $client->raison_sociale;
+        } else {
+            $client = ClientPhysique::find($facture->client_id);
+            if (! $client) {
+                return [];
+            }
+            $nom = trim(($client->nom ?? '').' '.($client->prenoms ?? ''));
+        }
+
+        return array_filter([
+            'ifu' => $client->ifu ?: null,
+            'name' => $nom ?: null,
+            'contact' => $client->email ?: ($client->telephone ?: null),
+            'address' => trim(($client->adresse ?? '').' '.($client->ville ?? '')) ?: null,
+        ]);
+    }
+
+    /**
+     * Traduit le mode de paiement local en libellé e-MCF.
+     */
+    protected function nomPaiementDgi(?string $modePaiement): string
+    {
+        return match (strtolower((string) $modePaiement)) {
+            'espèce', 'especes', 'cash', '', '0' => 'ESPECES',
+            'cheque', 'chèque', 'cheques' => 'CHEQUES',
+            'virement' => 'VIREMENT',
+            'carte_bancaire', 'carte', 'carte bancaire' => 'CARTEBANCAIRE',
+            'mobile_money', 'mobile money' => 'MOBILEMONEY',
+            'credit', 'crédit' => 'CREDIT',
+            'autre' => 'AUTRE',
+            default => 'ESPECES',
+        };
+    }
+
+    /**
      * Identité de l'opérateur transmise à l'e-MCF (id + nom).
+     *
+     * @return array{id: string, name: string}
      */
     protected function resoudreOperateur(Facture $facture, ?int $userId = null): array
     {
-        $user = null;
-
-        if ($userId) {
-            $user = \App\Models\User::find($userId);
-        }
-        if (!$user && auth()->check()) {
+        $user = $userId ? User::find($userId) : null;
+        if (! $user && auth()->check()) {
             $user = auth()->user();
-        }
-        if (!$user && $facture->created_by) {
-            $user = \App\Models\User::find($facture->created_by);
         }
 
         return [
-            'id' => (string) ($user->id ?? $facture->created_by ?? 0),
+            'id' => (string) ($user->id ?? $userId ?? 0),
             'name' => $user->name ?? 'Opérateur ResitFacturation',
         ];
     }
 
     /**
-     * Détecte un écart entre les totaux locaux et les totaux renvoyés par l'e-MCF.
-     * Retourne une description d'écart ou null si tout est conforme.
+     * Détecte un écart entre les totaux locaux et ceux renvoyés par l'e-MCF.
      */
     protected function detecterEcartTotaux(Facture $facture, array $reponse): ?string
     {
-        if (!isset($reponse['total'])) {
+        if (! isset($reponse['total'])) {
             return null;
         }
 
@@ -447,10 +474,11 @@ class FactureNormalisationService
         return null;
     }
 
+    /**
+     * @param  array<string, mixed>  $statut
+     */
     protected function rechercherUidEnAttente(array $statut, Facture $facture): ?string
     {
-        // Pas de champ métier standard pour retrouver la demande : la détection
-        // repose sur les uid déjà persistés localement.
         $uidConnus = $facture->normalisations()->whereNotNull('uid')->pluck('uid')->all();
 
         foreach ($statut['pendingRequestsList'] ?? [] as $pending) {

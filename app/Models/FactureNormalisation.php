@@ -29,10 +29,17 @@ class FactureNormalisation extends Model
     protected $casts = [
         'tentative' => 'integer',
         'confirmed_at' => 'datetime',
+        'request_json' => 'array',
+        'response_json' => 'array',
     ];
 
     public function facture(): BelongsTo
     {
         return $this->belongsTo(Facture::class, 'facture_id');
+    }
+
+    public function estConfirmee(): bool
+    {
+        return $this->statut === 'confirmee' && ! empty($this->code_meccef_dgi);
     }
 }

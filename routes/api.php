@@ -3,6 +3,7 @@
 use App\Models\CaisseArticle;
 use App\Models\ClientMorale;
 use App\Models\ClientPhysique;
+use App\Models\DgiConfiguration;
 use App\Models\ExerciceFacturation;
 use App\Models\Facture;
 use App\Models\FactureLigne;
@@ -10,7 +11,12 @@ use App\Models\FactureNormalisation;
 use App\Models\GroupeFacturation;
 use App\Models\TypeAib;
 use App\Models\TypeFacture;
+use App\Models\User;
 use App\Services\Caisse\FactureCalculService;
+use App\Services\Caisse\FactureNormalisationService;
+use App\Services\QrCodeService;
+use Barryvdh\DomPDF\Facade\Pdf;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
@@ -98,6 +104,136 @@ if (! function_exists('rf_normalize_client')) {
             'ville' => $client->ville,
             'adresse' => $client->adresse,
             'actif' => (bool) $client->actif,
+        ];
+    }
+}
+
+if (! function_exists('rf_normaliser_lignes')) {
+    /**
+     * Normalise et calcule chaque ligne côté serveur (prix unitaire TTC).
+     *
+     * @param  array<int, array<string, mixed>>  $lignes
+     * @return array<int, array<string, mixed>>
+     */
+    function rf_normaliser_lignes(array $lignes): array
+    {
+        $calcul = app(FactureCalculService::class);
+        $groupes = GroupeFacturation::where('actif', true)->get()->keyBy(
+            fn (GroupeFacturation $g) => strtoupper((string) $g->code)
+        );
+
+        $resultat = [];
+        foreach (array_values($lignes) as $index => $ligne) {
+            $taxGroup = strtoupper((string) ($ligne['tax_group'] ?? ''));
+            if ($taxGroup === '') {
+                $taxGroup = (float) ($ligne['taux_tva'] ?? 0) > 0 ? 'B' : 'F';
+            }
+
+            $groupe = $groupes->get($taxGroup);
+            if ($groupe) {
+                $taxGroup = strtoupper($groupe->code);
+                $ligne['taux_tva'] = (float) $groupe->taux_tva;
+            }
+
+            $designation = $ligne['designation'] ?? null;
+            if (! $designation && ! empty($ligne['designation_id'])) {
+                $designation = CaisseArticle::find($ligne['designation_id'])?->nom;
+            }
+
+            $calculee = $calcul->construireLigne(
+                designation: $designation ?: 'Ligne '.($index + 1),
+                prixUnitaireTtc: (float) ($ligne['prix_unitaire'] ?? 0),
+                quantite: (float) ($ligne['quantite'] ?? 1),
+                tauxTva: isset($ligne['taux_tva']) ? (float) $ligne['taux_tva'] : null,
+                taxGroup: $taxGroup ?: null,
+                rubriqueCode: $ligne['rubrique_code'] ?? null,
+                ordre: $index,
+                unite: $ligne['unite'] ?? 'unité',
+            );
+
+            $calculee['tax_group'] = $taxGroup ?: ($calculee['tax_group'] ?? null);
+            $resultat[] = $calculee;
+        }
+
+        return $resultat;
+    }
+}
+
+if (! function_exists('rf_totaux_lignes')) {
+    /**
+     * @param  array<int, array<string, mixed>>  $lignes
+     * @return array{montant_ht: float, tva: float, montant_ttc: float, montant_total: float, montant_restant: float}
+     */
+    function rf_totaux_lignes(array $lignes): array
+    {
+        return app(FactureCalculService::class)->calculerTotaux($lignes);
+    }
+}
+
+if (! function_exists('rf_titre_facture')) {
+    /**
+     * Titre affiché : FACTURE, FACTURE NORMALISÉE ou FACTURE D'AVOIR.
+     */
+    function rf_titre_facture(Facture $facture): string
+    {
+        $normalisation = $facture->derniereNormalisation;
+        $counters = (string) ($normalisation?->counters ?? '');
+        $typeDgi = $facture->typeFacture?->code_dgi ?? '';
+
+        $isAvoir = $facture->statut === Facture::STATUT_ANNULEE
+            || in_array($typeDgi, ['FA', 'EA'], true)
+            || str_contains($counters, 'FA')
+            || str_contains($counters, 'EA');
+
+        $isNormalisee = ! $isAvoir
+            && $normalisation?->statut === 'confirmee'
+            && ! empty($normalisation?->code_meccef_dgi);
+
+        if ($isAvoir) {
+            return 'FACTURE D\'AVOIR';
+        }
+
+        return $isNormalisee ? 'FACTURE NORMALISÉE' : 'FACTURE';
+    }
+}
+
+if (! function_exists('rf_normalisation_payload')) {
+    /**
+     * Sérialise une normalisation (avec QR SVG prêt à afficher).
+     *
+     * @return array<string, mixed>|null
+     */
+    function rf_normalisation_payload(?FactureNormalisation $normalisation): ?array
+    {
+        if (! $normalisation) {
+            return null;
+        }
+
+        $qrSvg = '';
+        $contenuQr = $normalisation->qr_code ?: $normalisation->code_meccef_dgi;
+        if ($contenuQr) {
+            try {
+                $qrSvg = app(QrCodeService::class)->svgDataUri($contenuQr, 140);
+            } catch (Throwable $e) {
+                $qrSvg = '';
+            }
+        }
+
+        return [
+            'id' => $normalisation->id,
+            'tentative' => $normalisation->tentative,
+            'statut' => $normalisation->statut,
+            'environnement' => $normalisation->environnement,
+            'e_mcf_nim' => $normalisation->e_mcf_nim,
+            'uid' => $normalisation->uid,
+            'code_meccef_dgi' => $normalisation->code_meccef_dgi,
+            'qr_code' => $normalisation->qr_code,
+            'qr_svg' => $qrSvg,
+            'counters' => $normalisation->counters,
+            'dgi_datetime' => $normalisation->dgi_datetime,
+            'error_code' => $normalisation->error_code,
+            'error_desc' => $normalisation->error_desc,
+            'confirmed_at' => $normalisation->confirmed_at,
         ];
     }
 }
@@ -748,10 +884,11 @@ Route::post('factures/calcul-montants', function (Request $request) {
 
 // Liste des factures
 Route::get('factures', function () {
-    $factures = Facture::with('typeFacture')->latest('id')->get()->map(function (Facture $f) {
+    $factures = Facture::with(['typeFacture', 'typeAib', 'derniereNormalisation'])->latest('id')->get()->map(function (Facture $f) {
         return [
             'id' => $f->id,
             'reference' => $f->reference,
+            'titre' => rf_titre_facture($f),
             'statut' => $f->statut,
             'statut_paiement' => $f->statut_paiement,
             'exercice' => $f->exercice,
@@ -760,7 +897,10 @@ Route::get('factures', function () {
             'montant_ht' => (float) $f->montant_ht,
             'montant_ttc' => (float) $f->montant_ttc,
             'montant_total' => (float) $f->montant_total,
+            'mode_paiement' => $f->mode_paiement,
             'typeFacture' => $f->typeFacture,
+            'typeAib' => $f->typeAib,
+            'normalisation' => rf_normalisation_payload($f->derniereNormalisation),
             'client' => rf_client_payload($f),
         ];
     });
@@ -770,7 +910,7 @@ Route::get('factures', function () {
 
 // Détail d'une facture
 Route::get('factures/{facture}', function (Facture $facture) {
-    $facture->load(['typeFacture', 'lignes', 'derniereNormalisation']);
+    $facture->load(['typeFacture', 'typeAib', 'lignes', 'derniereNormalisation']);
 
     $exercice = ExerciceFacturation::where('annee', $facture->exercice)->first();
 
@@ -781,6 +921,7 @@ Route::get('factures/{facture}', function (Facture $facture) {
             'unite' => $l->unite,
             'quantite' => (float) $l->quantite,
             'prix_unitaire' => (float) $l->prix_unitaire,
+            'tax_group' => $l->tax_group,
             'taux_tva' => (float) $l->taux_tva,
             'montant_ht' => (float) $l->montant_ht,
             'montant_tva' => (float) $l->montant_tva,
@@ -796,6 +937,7 @@ Route::get('factures/{facture}', function (Facture $facture) {
         'data' => [
             'id' => $facture->id,
             'reference' => $facture->reference,
+            'titre' => rf_titre_facture($facture),
             'statut' => $facture->statut,
             'statut_paiement' => $facture->statut_paiement,
             'objet' => $facture->objet,
@@ -803,6 +945,12 @@ Route::get('factures/{facture}', function (Facture $facture) {
             'date_emission' => $facture->date_emission?->toDateString(),
             'date_echeance' => $facture->date_echeance?->toDateString(),
             'typeFacture' => $facture->typeFacture,
+            'typeAib' => $facture->typeAib,
+            'type_aib_id' => $facture->type_aib_id,
+            'taux_aib' => (float) $facture->taux_aib,
+            'montant_aib' => (float) $facture->montant_aib,
+            'mode_paiement' => $facture->mode_paiement,
+            'reference_origine' => $facture->reference_origine,
             'client' => rf_client_payload($facture),
             'exercice' => $exercice ? [
                 'id' => $exercice->id,
@@ -812,16 +960,22 @@ Route::get('factures/{facture}', function (Facture $facture) {
             ] : null,
             'lignes' => $lignes,
             'montant_ht' => (float) $facture->montant_ht,
+            'tva' => (float) $facture->tva,
+            'montant_ttc' => (float) $facture->montant_ttc,
+            'montant_total' => (float) $facture->montant_total,
             'montant_ht_format' => rf_money($facture->montant_ht),
             'montant_tva_format' => rf_money($facture->tva),
             'montant_ttc_format' => rf_money($facture->montant_ttc),
             'frais_gestion_format' => rf_money($facture->frais_gestion),
-            'derniereNormalisation' => $facture->derniereNormalisation,
+            'derniereNormalisation' => rf_normalisation_payload($facture->derniereNormalisation),
+            'normalisations' => $facture->normalisations()->orderByDesc('tentative')->get()->map(
+                fn (FactureNormalisation $n) => rf_normalisation_payload($n)
+            ),
         ],
     ]);
 });
 
-// Création d'une facture
+// Création d'une facture (multi-lignes ; mono-ligne accepté pour compatibilité)
 Route::post('factures', function (Request $request) {
     $data = $request->validate([
         'reference' => 'nullable|string|max:255',
@@ -829,23 +983,54 @@ Route::post('factures', function (Request $request) {
         'exercice_id' => 'nullable|integer|exists:exercices_facturation,id',
         'client_physique_id' => 'nullable|integer|exists:client_physiques,id',
         'client_moral_id' => 'nullable|integer|exists:client_morales,id',
-        'designation_id' => 'required|integer|exists:caisse_articles,id',
+        'designation_id' => 'nullable|integer|exists:caisse_articles,id',
         'quantite' => 'nullable|numeric|min:0.001',
         'prix_unitaire' => 'nullable|numeric|min:0',
         'libelle_ligne' => 'nullable|string',
         'taux_tva' => 'nullable|numeric|min:0|max:100',
         'objet' => 'nullable|string|max:255',
         'reference_origine' => 'nullable|string|max:24',
+        'mode_paiement' => 'nullable|string|max:30',
+        'type_aib_id' => 'nullable|integer|exists:types_aib,id',
+        'taux_aib' => 'nullable|numeric|min:0|max:100',
+        'date_emission' => 'nullable|date',
+        'lignes' => 'nullable|array|min:1',
+        'lignes.*.designation' => 'nullable|string|max:255',
+        'lignes.*.designation_id' => 'nullable|integer|exists:caisse_articles,id',
+        'lignes.*.unite' => 'nullable|string|max:50',
+        'lignes.*.quantite' => 'nullable|numeric|min:0.001',
+        'lignes.*.prix_unitaire' => 'nullable|numeric|min:0',
+        'lignes.*.tax_group' => 'nullable|string|max:1',
+        'lignes.*.taux_tva' => 'nullable|numeric|min:0|max:100',
+        'lignes.*.rubrique_code' => 'nullable|string|max:10',
     ]);
 
-    $article = CaisseArticle::findOrFail($data['designation_id']);
+    $lignesBrutes = $data['lignes'] ?? null;
 
-    $quantite = (float) ($data['quantite'] ?? 1);
-    $tauxTva = (float) ($data['taux_tva'] ?? 0);
-    $prixUnitaire = array_key_exists('prix_unitaire', $data) && $data['prix_unitaire'] !== null
-        ? (float) $data['prix_unitaire']
-        : (float) $article->montant;
-    $montants = rf_calcul_montants($prixUnitaire, $quantite, $tauxTva);
+    // Compatibilité mono-ligne (ancien formulaire).
+    if (empty($lignesBrutes)) {
+        if (empty($data['designation_id'])) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Au moins une ligne de facture est requise.',
+            ], 422);
+        }
+
+        $article = CaisseArticle::findOrFail($data['designation_id']);
+        $lignesBrutes = [[
+            'designation' => $data['libelle_ligne'] ?? $article->nom,
+            'unite' => 'unité',
+            'quantite' => (float) ($data['quantite'] ?? 1),
+            'prix_unitaire' => array_key_exists('prix_unitaire', $data) && $data['prix_unitaire'] !== null
+                ? (float) $data['prix_unitaire']
+                : (float) $article->montant,
+            'tax_group' => $article->tax_group,
+            'taux_tva' => $data['taux_tva'] ?? ($article->groupeFacturation?->taux_tva ?? 0),
+        ]];
+    }
+
+    $lignes = rf_normaliser_lignes($lignesBrutes);
+    $totaux = rf_totaux_lignes($lignes);
 
     $clientType = null;
     $clientId = null;
@@ -865,49 +1050,57 @@ Route::post('factures', function (Request $request) {
         }
     }
 
+    $dateEmission = ! empty($data['date_emission'])
+        ? Carbon::parse($data['date_emission'])->toDateString()
+        : now()->toDateString();
+
     $reference = ($data['reference'] ?? null) ?: rf_next_reference($annee);
+
+    // AIB : taux fourni, sinon taux du type AIB sélectionné.
+    $tauxAib = (float) ($data['taux_aib'] ?? 0);
+    $typeAibId = $data['type_aib_id'] ?? null;
+    if ($tauxAib <= 0 && $typeAibId) {
+        $tauxAib = (float) (TypeAib::find($typeAibId)?->taux ?? 0);
+    }
+    $montantAib = round($totaux['montant_ttc'] * $tauxAib / 100, 2);
+
+    $objetParDefaut = collect($lignes)->pluck('designation')->filter()->implode(', ');
+    $modePaiement = $data['mode_paiement'] ?? 'espèce';
 
     $facture = Facture::create([
         'reference' => $reference,
         'exercice' => $annee,
-        'statut' => 'emise',
-        'statut_paiement' => 'impaye',
-        'objet' => $data['objet'] ?? ($data['libelle_ligne'] ?? $article->nom),
+        'statut' => Facture::STATUT_EMISEE,
+        'statut_paiement' => Facture::STATUT_PAIEMENT_IMPAYE,
+        'objet' => $data['objet'] ?? ($objetParDefaut ?: null),
         'type_facture_id' => $data['type_facture_id'],
         'client_id' => $clientId,
         'client_type' => $clientType,
         'reference_origine' => $data['reference_origine'] ?? null,
-        'montant_ht' => $montants['montant_ht'],
-        'tva' => $montants['montant_tva'],
-        'montant_ttc' => $montants['montant_ttc'],
+        'mode_paiement' => $modePaiement,
+        'type_aib_id' => $typeAibId,
+        'taux_aib' => $tauxAib,
+        'montant_aib' => $montantAib,
+        'montant_ht' => $totaux['montant_ht'],
+        'tva' => $totaux['tva'],
+        'montant_ttc' => $totaux['montant_ttc'],
         'remise' => 0,
-        'montant_total' => $montants['montant_ttc'],
+        'montant_total' => $totaux['montant_total'],
         'montant_acompte' => 0,
-        'montant_restant' => $montants['montant_ttc'],
-        'frais_gestion' => $montants['frais_gestion'],
-        'date_emission' => now()->toDateString(),
-        'date_echeance' => now()->addDays(30)->toDateString(),
+        'montant_restant' => $totaux['montant_restant'],
+        'frais_gestion' => 0,
+        'date_emission' => $dateEmission,
+        'date_echeance' => Carbon::parse($dateEmission)->addDays(30)->toDateString(),
     ]);
 
-    FactureLigne::create([
-        'facture_id' => $facture->id,
-        'rubrique_code' => null,
-        'designation' => $data['libelle_ligne'] ?: $article->nom,
-        'unite' => 'unité',
-        'quantite' => $quantite,
-        'prix_unitaire' => $prixUnitaire,
-        'tax_group' => $article->tax_group,
-        'montant_ht' => $montants['montant_ht'],
-        'taux_tva' => $tauxTva,
-        'montant_tva' => $montants['montant_tva'],
-        'montant_ttc' => $montants['montant_ttc'],
-        'ordre' => 0,
-    ]);
+    foreach ($lignes as $ligne) {
+        $facture->lignes()->create($ligne);
+    }
 
     return response()->json([
         'success' => true,
         'message' => 'Facture créée avec succès.',
-        'data' => $facture->fresh(),
+        'data' => $facture->load(['typeFacture', 'typeAib', 'lignes']),
     ], 201);
 });
 
@@ -919,20 +1112,200 @@ Route::delete('factures/{facture}', function (Facture $facture) {
     return response()->json(['success' => true, 'message' => 'Facture supprimée.']);
 });
 
-// PDF (aperçu HTML imprimable, en attendant le moteur PDF)
+// PDF de la facture (moteur DomPDF, format GESCANO)
 Route::get('factures/{facture}/pdf', function (Facture $facture) {
-    $facture->load(['typeFacture', 'lignes']);
+    $facture->load(['typeFacture', 'typeAib', 'lignes', 'derniereNormalisation']);
+
+    $configuration = DgiConfiguration::active()->first();
+    $normalisation = $facture->derniereNormalisation;
     $client = rf_client_payload($facture);
 
-    $clientNom = $client['client_moral']->raison_sociale
-        ?? trim(($client['client_physique']->nom ?? '').' '.($client['client_physique']->prenoms ?? ''))
-        ?: '-';
+    $nomClient = $client['client_moral']?->raison_sociale
+        ?? trim(($client['client_physique']->nom ?? '').' '.($client['client_physique']?->prenoms ?? ''))
+        ?: null;
+    $ifuClient = $client['client_moral']?->ifu ?? $client['client_physique']?->ifu;
+    $adresseClient = trim(
+        ($client['client_moral']?->adresse ?? $client['client_physique']?->adresse ?? '').' '.
+        ($client['client_moral']?->ville ?? $client['client_physique']?->ville ?? '')
+    );
 
-    $html = view('pdf.facture', [
-        'facture' => $facture,
-        'clientNom' => $clientNom,
-        'money' => 'rf_money',
-    ])->render();
+    $qrCodeDataUri = '';
+    $contenuQr = $normalisation?->qr_code ?: $normalisation?->code_meccef_dgi;
+    if ($contenuQr) {
+        try {
+            $qrCodeDataUri = app(QrCodeService::class)->svgDataUri($contenuQr, 100);
+        } catch (Throwable $e) {
+            $qrCodeDataUri = '';
+        }
+    }
 
-    return response($html)->header('Content-Type', 'text/html; charset=UTF-8');
+    $totalTtc = (float) $facture->montant_total;
+    try {
+        $montantEnLettres = (new NumberFormatter('fr', NumberFormatter::SPELLOUT))->format((int) round($totalTtc));
+    } catch (Throwable $e) {
+        $montantEnLettres = (string) round($totalTtc);
+    }
+
+    $caissiere = $facture->created_by ? (User::find($facture->created_by)?->name) : null;
+    $caissiere = $caissiere ?: (auth()->user()->name ?? 'Opérateur ResitFacturation');
+
+    $groupesTaxes = [];
+    foreach ($facture->lignes as $ligne) {
+        $grp = strtoupper((string) ($ligne->tax_group ?: 'F'));
+        if (! isset($groupesTaxes[$grp])) {
+            $groupesTaxes[$grp] = [
+                'groupe' => $grp,
+                'taux' => (float) ($ligne->taux_tva ?? 0),
+                'ht' => 0.0,
+                'taxe' => 0.0,
+                'ttc' => 0.0,
+            ];
+        }
+        $groupesTaxes[$grp]['ht'] += (float) ($ligne->montant_ht ?? 0);
+        $groupesTaxes[$grp]['taxe'] += (float) ($ligne->montant_tva ?? 0);
+        $groupesTaxes[$grp]['ttc'] += (float) ($ligne->montant_ttc ?? 0);
+    }
+    ksort($groupesTaxes);
+
+    $dgiDt = $normalisation?->dgi_datetime ?? ($normalisation?->confirmed_at?->format('d/m/Y H:i:s'));
+    $dateDgi = '-';
+    $heureDgi = '-';
+    if ($dgiDt) {
+        $parts = explode(' ', trim($dgiDt));
+        $dateDgi = $parts[0] ?? '-';
+        $heureDgi = $parts[1] ?? '-';
+    }
+
+    $titre = rf_titre_facture($facture);
+
+    $pdf = Pdf::loadView('pdf.facture_normalisee', compact(
+        'facture',
+        'configuration',
+        'normalisation',
+        'nomClient',
+        'ifuClient',
+        'adresseClient',
+        'qrCodeDataUri',
+        'montantEnLettres',
+        'caissiere',
+        'groupesTaxes',
+        'dateDgi',
+        'heureDgi',
+        'titre'
+    ))->setPaper('a4', 'portrait');
+
+    $filename = 'facture_'.str_replace(['/', '\\'], '_', (string) $facture->reference).'.pdf';
+
+    return $pdf->download($filename);
+});
+
+/* =====================================================================
+   NORMALISATION DGI (e-MCF)
+   ===================================================================== */
+
+Route::post('factures/{facture}/normaliser', function (Facture $facture) {
+    try {
+        $service = app(FactureNormalisationService::class);
+        $normalisation = $service->normaliser($facture, auth()->id());
+    } catch (RuntimeException $e) {
+        return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+    }
+
+    return response()->json([
+        'success' => $normalisation->statut !== 'rejetee',
+        'message' => match ($normalisation->statut) {
+            'confirmee' => 'Facture normalisée avec succès.',
+            'en_attente' => 'Facture soumise, en attente de confirmation.',
+            'ecart_totaux' => 'Totaux incohérents avec la DGI : normalisation suspendue.',
+            'erreur_reseau' => $normalisation->error_desc ?? 'DGI injoignable, réessayez plus tard.',
+            default => $normalisation->error_desc ?? 'La normalisation a échoué.',
+        },
+        'data' => rf_normalisation_payload($normalisation),
+    ], $normalisation->statut === 'confirmee' ? 200 : 422);
+});
+
+Route::post('factures/{facture}/confirmer', function (Facture $facture) {
+    try {
+        $service = app(FactureNormalisationService::class);
+        $normalisation = $service->confirmerEnAttente($facture, auth()->id());
+    } catch (RuntimeException $e) {
+        return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+    }
+
+    return response()->json([
+        'success' => $normalisation->statut === 'confirmee',
+        'message' => $normalisation->statut === 'confirmee'
+            ? 'Facture confirmée auprès de la DGI.'
+            : ($normalisation->error_desc ?? 'La confirmation a échoué.'),
+        'data' => rf_normalisation_payload($normalisation),
+    ], $normalisation->statut === 'confirmee' ? 200 : 422);
+});
+
+Route::post('factures/{facture}/annuler', function (Facture $facture) {
+    try {
+        $service = app(FactureNormalisationService::class);
+        $normalisation = $service->annulerFactureNormalisee($facture, auth()->id());
+    } catch (RuntimeException $e) {
+        return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+    }
+
+    return response()->json([
+        'success' => true,
+        'message' => 'Facture annulée avec succès (facture d\'avoir émise auprès de la DGI).',
+        'data' => rf_normalisation_payload($normalisation),
+    ]);
+});
+
+Route::post('factures/{facture}/annuler-attente', function (Facture $facture) {
+    try {
+        $service = app(FactureNormalisationService::class);
+        $normalisation = $service->annulerEnAttente($facture, auth()->id());
+    } catch (RuntimeException $e) {
+        return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+    }
+
+    return response()->json([
+        'success' => true,
+        'message' => 'Demande de facture annulée auprès de la DGI.',
+        'data' => rf_normalisation_payload($normalisation),
+    ]);
+});
+
+Route::get('factures/{facture}/normalisations', function (Facture $facture) {
+    return response()->json([
+        'success' => true,
+        'data' => $facture->normalisations()->orderByDesc('tentative')->get()->map(
+            fn (FactureNormalisation $n) => rf_normalisation_payload($n)
+        ),
+    ]);
+});
+
+Route::get('factures/{facture}/payload-dgi', function (Facture $facture) {
+    $facture->load(['typeFacture', 'typeAib', 'lignes']);
+
+    return response()->json([
+        'success' => true,
+        'data' => app(FactureNormalisationService::class)->construirePayload($facture, auth()->id()),
+    ]);
+});
+
+Route::get('dgi/configuration', function () {
+    $config = DgiConfiguration::active()->first();
+
+    if (! $config) {
+        return response()->json(['success' => false, 'message' => 'Aucune configuration DGI active.'], 404);
+    }
+
+    return response()->json([
+        'success' => true,
+        'data' => [
+            'libelle' => $config->libelle,
+            'environnement' => $config->environnement,
+            'ifu' => $config->ifu,
+            'nim' => $config->nim,
+            'shop_name' => $config->shop_name,
+            'shop_address' => $config->shop_address,
+            'simulateur' => $config->estSimulateur(),
+        ],
+    ]);
 });

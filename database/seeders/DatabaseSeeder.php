@@ -23,5 +23,6 @@ class DatabaseSeeder extends Seeder
         ]);
 
         $this->call(BillingSeeder::class);
+        $this->call(DgiConfigurationSeeder::class);
     }
 }

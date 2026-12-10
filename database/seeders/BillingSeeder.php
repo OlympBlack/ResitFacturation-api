@@ -68,8 +68,8 @@ class BillingSeeder extends Seeder
                 'code' => 'F',
                 'libelle' => 'Réservé',
                 'description' => "Opération réalisée par une entreprise assujettie à la TVA, soumise à la fois à la TVA et à d'autres taxes telles que la Taxe de Séjour (articles 291 à 293) ou la Contribution sur la Vente de Services de Communications Électroniques (article 273 du CGI). TVA et autres taxes facturées selon les modes de calcul prévus.",
-                'is_taxable' => true,
-                'taux_tva' => 18,
+                'is_taxable' => false,
+                'taux_tva' => 0,
             ],
         ];
         foreach ($groupes as $i => $groupe) {
