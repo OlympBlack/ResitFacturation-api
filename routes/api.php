@@ -730,11 +730,15 @@ Route::post('factures/calcul-montants', function (Request $request) {
         'designation_id' => 'required|integer|exists:caisse_articles,id',
         'taux_tva' => 'nullable|numeric|min:0|max:100',
         'quantite' => 'nullable|numeric|min:0.001',
+        'prix_unitaire' => 'nullable|numeric|min:0',
     ]);
 
     $article = CaisseArticle::findOrFail($data['designation_id']);
+    $prixUnitaire = array_key_exists('prix_unitaire', $data) && $data['prix_unitaire'] !== null
+        ? (float) $data['prix_unitaire']
+        : (float) $article->montant;
     $montants = rf_calcul_montants(
-        (float) $article->montant,
+        $prixUnitaire,
         (float) ($data['quantite'] ?? 1),
         (float) ($data['taux_tva'] ?? 0)
     );
@@ -827,6 +831,7 @@ Route::post('factures', function (Request $request) {
         'client_moral_id' => 'nullable|integer|exists:client_morales,id',
         'designation_id' => 'required|integer|exists:caisse_articles,id',
         'quantite' => 'nullable|numeric|min:0.001',
+        'prix_unitaire' => 'nullable|numeric|min:0',
         'libelle_ligne' => 'nullable|string',
         'taux_tva' => 'nullable|numeric|min:0|max:100',
         'objet' => 'nullable|string|max:255',
@@ -837,7 +842,10 @@ Route::post('factures', function (Request $request) {
 
     $quantite = (float) ($data['quantite'] ?? 1);
     $tauxTva = (float) ($data['taux_tva'] ?? 0);
-    $montants = rf_calcul_montants((float) $article->montant, $quantite, $tauxTva);
+    $prixUnitaire = array_key_exists('prix_unitaire', $data) && $data['prix_unitaire'] !== null
+        ? (float) $data['prix_unitaire']
+        : (float) $article->montant;
+    $montants = rf_calcul_montants($prixUnitaire, $quantite, $tauxTva);
 
     $clientType = null;
     $clientId = null;
@@ -887,7 +895,7 @@ Route::post('factures', function (Request $request) {
         'designation' => $data['libelle_ligne'] ?: $article->nom,
         'unite' => 'unité',
         'quantite' => $quantite,
-        'prix_unitaire' => (float) $article->montant,
+        'prix_unitaire' => $prixUnitaire,
         'tax_group' => $article->tax_group,
         'montant_ht' => $montants['montant_ht'],
         'taux_tva' => $tauxTva,
