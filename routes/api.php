@@ -272,9 +272,12 @@ Route::get('dashboard', function () {
         return [
             'id' => $f->id,
             'reference' => $f->reference,
+            'titre' => rf_titre_facture($f),
             'date_emission' => $f->date_emission?->toDateString(),
             'montant_ttc' => (float) $f->montant_ttc,
+            'statut' => $f->statut,
             'statut_paiement' => $f->statut_paiement,
+            'normalisation' => $f->derniereNormalisation?->statut,
             'typeFacture' => $f->typeFacture,
             'client' => rf_client_payload($f),
         ];
