@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Middleware\ApiTokenAuth;
 use App\Models\CaisseArticle;
 use App\Models\ClientMorale;
 use App\Models\ClientPhysique;
@@ -18,7 +19,9 @@ use App\Services\QrCodeService;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Str;
 
 /* =====================================================================
    API Routes for ResitFacturation - Billing Module
@@ -237,6 +240,67 @@ if (! function_exists('rf_normalisation_payload')) {
         ];
     }
 }
+
+/* =====================================================================
+   AUTHENTIFICATION (login uniquement, sans inscription)
+   ===================================================================== */
+Route::post('auth/login', function (Request $request) {
+    $credentials = $request->validate([
+        'email' => 'required|email',
+        'password' => 'required|string',
+    ]);
+
+    $user = User::where('email', $credentials['email'])->first();
+
+    if (! $user || ! Hash::check($credentials['password'], $user->password)) {
+        return response()->json([
+            'success' => false,
+            'message' => 'Identifiants incorrects.',
+        ], 401);
+    }
+
+    $plainToken = Str::random(60);
+    $user->forceFill([
+        'api_token' => hash('sha256', $plainToken),
+    ])->save();
+
+    return response()->json([
+        'success' => true,
+        'token' => $plainToken,
+        'user' => [
+            'id' => $user->id,
+            'name' => $user->name,
+            'email' => $user->email,
+        ],
+    ]);
+});
+
+Route::middleware(ApiTokenAuth::class)->group(function () {
+
+Route::get('auth/me', function (Request $request) {
+    $user = $request->user();
+
+    return response()->json([
+        'success' => true,
+        'user' => [
+            'id' => $user->id,
+            'name' => $user->name,
+            'email' => $user->email,
+        ],
+    ]);
+});
+
+Route::post('auth/logout', function (Request $request) {
+    $user = $request->user();
+    if ($user) {
+        $user->forceFill(['api_token' => null])->save();
+    }
+
+    return response()->json([
+        'success' => true,
+        'message' => 'Déconnexion réussie.',
+    ]);
+});
 
 /* =====================================================================
    TABLEAU DE BORD
@@ -1341,4 +1405,6 @@ Route::get('dgi/configuration', function () {
             'simulateur' => $config->estSimulateur(),
         ],
     ]);
+});
+
 });
