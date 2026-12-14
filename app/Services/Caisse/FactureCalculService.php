@@ -90,9 +90,11 @@ class FactureCalculService
 
     /**
      * Calcule les totaux d'une facture à partir de ses lignes
-     * (montants HT/TVA/TTC déjà renseignés).
+     * (montants HT/TVA/TTC déjà renseignés) et du taux AIB éventuel.
+     * Selon la norme DGI (e-MCF), l'AIB est calculé sur le montant HT
+     * et s'ajoute au Total TTC pour former le montant total (net à payer).
      */
-    public function calculerTotaux(array $lignes): array
+    public function calculerTotaux(array $lignes, float $tauxAib = 0.0): array
     {
         $montantHt = 0.0;
         $montantTva = 0.0;
@@ -104,12 +106,18 @@ class FactureCalculService
             $montantTtc += (float) ($ligne['montant_ttc'] ?? 0);
         }
 
+        $montantHtArrondi = $this->arrondir($montantHt);
+        $montantTtcArrondi = $this->arrondir($montantTtc);
+        $montantAib = $tauxAib > 0 ? round($montantHtArrondi * $tauxAib / 100, 0) : 0.0;
+        $montantTotal = $this->arrondir($montantTtcArrondi + $montantAib);
+
         return [
-            'montant_ht' => $this->arrondir($montantHt),
+            'montant_ht' => $montantHtArrondi,
             'tva' => $this->arrondir($montantTva),
-            'montant_ttc' => $this->arrondir($montantTtc),
-            'montant_total' => $this->arrondir($montantTtc),
-            'montant_restant' => $this->arrondir($montantTtc),
+            'montant_ttc' => $montantTtcArrondi,
+            'montant_aib' => $montantAib,
+            'montant_total' => $montantTotal,
+            'montant_restant' => $montantTotal,
         ];
     }
 

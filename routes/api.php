@@ -1087,12 +1087,14 @@ Route::post('factures', function (Request $request) {
     $reference = ($data['reference'] ?? null) ?: rf_next_reference($annee);
 
     // AIB : taux fourni, sinon taux du type AIB sélectionné.
+    // Norme DGI : AIB calculé sur le montant HT et ajouté au net à payer (montant_total).
     $tauxAib = (float) ($data['taux_aib'] ?? 0);
     $typeAibId = $data['type_aib_id'] ?? null;
     if ($tauxAib <= 0 && $typeAibId) {
         $tauxAib = (float) (TypeAib::find($typeAibId)?->taux ?? 0);
     }
-    $montantAib = round($totaux['montant_ttc'] * $tauxAib / 100, 2);
+    $montantAib = $tauxAib > 0 ? round($totaux['montant_ht'] * $tauxAib / 100, 0) : 0;
+    $montantTotal = round($totaux['montant_ttc'] + $montantAib, 2);
 
     $objetParDefaut = collect($lignes)->pluck('designation')->filter()->implode(', ');
     $modePaiement = $data['mode_paiement'] ?? 'espèce';
@@ -1115,9 +1117,9 @@ Route::post('factures', function (Request $request) {
         'tva' => $totaux['tva'],
         'montant_ttc' => $totaux['montant_ttc'],
         'remise' => 0,
-        'montant_total' => $totaux['montant_total'],
+        'montant_total' => $montantTotal,
         'montant_acompte' => 0,
-        'montant_restant' => $totaux['montant_restant'],
+        'montant_restant' => $montantTotal,
         'frais_gestion' => 0,
         'date_emission' => $dateEmission,
         'date_echeance' => Carbon::parse($dateEmission)->addDays(30)->toDateString(),

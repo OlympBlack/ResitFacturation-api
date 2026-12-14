@@ -241,8 +241,10 @@ class JustificatifService
                     $factureData = array_merge($factureData, $this->resoudreTotauxLignes($lignes));
                 }
 
-                if (!empty($factureData['taux_aib']) && (float) $factureData['taux_aib'] > 0 && empty($factureData['montant_aib'])) {
-                    $factureData['montant_aib'] = round(((float) ($factureData['montant_ttc'] ?? 0)) * (float) $factureData['taux_aib'] / 100, 2);
+                if (!empty($factureData['taux_aib']) && (float) $factureData['taux_aib'] > 0) {
+                    $factureData['montant_aib'] = round(((float) ($factureData['montant_ht'] ?? 0)) * (float) $factureData['taux_aib'] / 100, 0);
+                    $factureData['montant_total'] = round(((float) ($factureData['montant_ttc'] ?? 0)) + $factureData['montant_aib'], 2);
+                    $factureData['montant_restant'] = $factureData['montant_total'];
                 }
 
                 if ($justificatif->facture) {
