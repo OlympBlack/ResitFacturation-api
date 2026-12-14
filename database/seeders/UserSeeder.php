@@ -13,8 +13,6 @@ class UserSeeder extends Seeder
      */
     public function run(): void
     {
-        User::where('email', 'admin@resitfacturation.com')->delete();
-
         User::updateOrCreate(
             ['email' => 'facturation@resit.com'],
             [
