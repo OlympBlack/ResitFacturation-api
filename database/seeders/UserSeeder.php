@@ -13,12 +13,15 @@ class UserSeeder extends Seeder
      */
     public function run(): void
     {
+        User::where('email', 'admin@resitfacturation.com')->delete();
+
         User::updateOrCreate(
-            ['email' => 'admin@resitfacturation.com'],
+            ['email' => 'facturation@resit.com'],
             [
                 'name' => 'Administrateur ResitFacturation',
-                'password' => Hash::make('password'),
+                'password' => Hash::make('resitfacturation1234'),
             ]
         );
     }
 }
+
