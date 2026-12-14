@@ -78,19 +78,7 @@ class FactureNormalisationService
                 }
 
                 // Aligner l'AIB (calculé sur le HT) et le total (TTC + AIB) avant soumission à la DGI.
-                if ((float) $factureVerrouillee->taux_aib > 0) {
-                    $aibAttendu = round(((float) $factureVerrouillee->montant_ht) * (float) $factureVerrouillee->taux_aib / 100, 0);
-                    $totalAttendu = round(((float) $factureVerrouillee->montant_ttc) + $aibAttendu, 2);
-                    if (
-                        abs((float) $factureVerrouillee->montant_aib - $aibAttendu) > 0.01
-                        || abs((float) $factureVerrouillee->montant_total - $totalAttendu) > 0.01
-                    ) {
-                        $factureVerrouillee->montant_aib = $aibAttendu;
-                        $factureVerrouillee->montant_total = $totalAttendu;
-                        $factureVerrouillee->montant_restant = max(0, round($totalAttendu - (float) $factureVerrouillee->montant_acompte, 2));
-                        $factureVerrouillee->save();
-                    }
-                }
+                app(FactureCalculService::class)->synchroniserAib($factureVerrouillee);
 
                 $payload = $this->construirePayload($factureVerrouillee, $userId);
                 $normalisation->request_json = $payload;

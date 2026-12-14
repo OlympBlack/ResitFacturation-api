@@ -155,6 +155,33 @@ class FactureCalculService
     }
 
     /**
+     * Synchronise l'AIB (calculé sur le HT) et le total (TTC + AIB) d'une facture
+     * non encore confirmée auprès de la DGI.
+     */
+    public function synchroniserAib(\App\Models\Facture $facture): void
+    {
+        if ((float) $facture->taux_aib <= 0) {
+            return;
+        }
+        if ($facture->derniereNormalisation?->statut === 'confirmee') {
+            return;
+        }
+
+        $aibAttendu = round(((float) $facture->montant_ht) * (float) $facture->taux_aib / 100, 0);
+        $totalAttendu = round(((float) $facture->montant_ttc) + $aibAttendu, 2);
+
+        if (
+            abs((float) $facture->montant_aib - $aibAttendu) > 0.01
+            || abs((float) $facture->montant_total - $totalAttendu) > 0.01
+        ) {
+            $facture->montant_aib = $aibAttendu;
+            $facture->montant_total = $totalAttendu;
+            $facture->montant_restant = max(0, round($totalAttendu - (float) $facture->montant_acompte, 2));
+            $facture->save();
+        }
+    }
+
+    /**
      * Arrondi au centime (2 décimales), mode half-up.
      */
     public function arrondir(float $montant): float

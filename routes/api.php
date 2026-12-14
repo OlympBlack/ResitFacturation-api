@@ -941,6 +941,7 @@ Route::get('factures', function () {
 // Détail d'une facture
 Route::get('factures/{facture}', function (Facture $facture) {
     $facture->load(['typeFacture', 'typeAib', 'lignes', 'derniereNormalisation']);
+    app(FactureCalculService::class)->synchroniserAib($facture);
 
     $exercice = ExerciceFacturation::where('annee', $facture->exercice)->first();
 
