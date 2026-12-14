@@ -16,7 +16,7 @@ class UserSeeder extends Seeder
         User::updateOrCreate(
             ['email' => 'facturation@resit.com'],
             [
-                'name' => 'Administrateur ResitFacturation',
+                'name' => 'ResitFacturation',
                 'password' => Hash::make('resitfacturation1234'),
             ]
         );
