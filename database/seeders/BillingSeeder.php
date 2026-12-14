@@ -6,6 +6,7 @@ use App\Models\CaisseArticle;
 use App\Models\ClientMorale;
 use App\Models\ClientPhysique;
 use App\Models\ExerciceFacturation;
+use App\Models\Facture;
 use App\Models\GroupeFacturation;
 use App\Models\TypeAib;
 use App\Models\TypeFacture;
@@ -116,9 +117,45 @@ class BillingSeeder extends Seeder
             ['raison_sociale' => 'Resit Technologies SARL', 'telephone' => '+22900000002', 'ville' => 'Cotonou', 'actif' => true]
         );
 
-        TypeAib::updateOrCreate(
-            ['code' => 'AIB'],
-            ['libelle' => 'Acompte sur impôt', 'taux' => 1, 'code_dgi' => 'AIB', 'actif' => true, 'par_defaut' => true, 'ordre' => 0]
-        );
+        $legacyAibIds = TypeAib::where('code', 'AIB')->pluck('id');
+        if ($legacyAibIds->isNotEmpty() && ! Facture::whereIn('type_aib_id', $legacyAibIds)->exists()) {
+            TypeAib::whereIn('id', $legacyAibIds)->delete();
+        }
+
+        $typesAib = [
+            [
+                'code' => 'AIB1',
+                'libelle' => 'AIB 1%',
+                'taux' => 1.00,
+                'code_dgi' => 'A',
+                'description' => "Applicable aux personnes physiques et morales immatriculées à l'IFU (régime réel ou TPS, commerçants et prestataires réguliers).",
+                'actif' => true,
+                'par_defaut' => false,
+                'ordre' => 1,
+            ],
+            [
+                'code' => 'AIB3',
+                'libelle' => 'AIB 3%',
+                'taux' => 3.00,
+                'code_dgi' => null,
+                'description' => 'Applicable aux entreprises de BTP, travaux publics et prestataires de services spécifiques (selon le barème sectoriel DGI).',
+                'actif' => true,
+                'par_defaut' => false,
+                'ordre' => 2,
+            ],
+            [
+                'code' => 'AIB5',
+                'libelle' => 'AIB 5%',
+                'taux' => 5.00,
+                'code_dgi' => 'B',
+                'description' => "Applicable aux personnes non immatriculées à l'IFU ou aux prestataires occasionnels non assujettis.",
+                'actif' => true,
+                'par_defaut' => false,
+                'ordre' => 3,
+            ],
+        ];
+        foreach ($typesAib as $typeAib) {
+            TypeAib::updateOrCreate(['code' => $typeAib['code']], $typeAib);
+        }
     }
 }
